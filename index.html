@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AR Gesture Shooter - Specific Version</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Courier New', Courier, monospace; }
+        #container { position: relative; width: 100vw; height: 100vh; }
+        
+        /* 视频层：镜像翻转，位于底层 */
+        #input-video {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            object-fit: cover; transform: scaleX(-1); z-index: 1;
+        }
+
+        /* 3D 渲染层：透明，位于上层 */
+        #output-canvas {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 2; pointer-events: none;
+        }
+
+        /* UI 层 */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 3; pointer-events: none;
+        }
+
+        #score-board {
+            position: absolute; top: 20px; left: 20px;
+            color: #0ff; font-size: 24px; font-weight: bold;
+            text-shadow: 0 0 10px #0ff;
+        }
+
+        /* 浮动文字特效 */
+        .float-text {
+            position: absolute; font-weight: bold; font-size: 30px;
+            animation: floatUp 1s ease-out forwards;
+        }
+        @keyframes floatUp {
+            0% { transform: translateY(0) scale(1); opacity: 1; }
+            100% { transform: translateY(-50px) scale(1.5); opacity: 0; }
+        }
+
+        /* 启动遮罩 */
+        #start-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.8); z-index: 10; display: flex;
+            justify-content: center; align-items: center; color: white;
+            flex-direction: column; cursor: pointer;
+        }
+        h1 { margin: 0 0 20px 0; text-shadow: 0 0 20px #f0f; }
+        p { color: #aaa; }
+    </style>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+<div id="container">
+    <video id="input-video" playsinline></video>
+    <canvas id="output-canvas"></canvas>
+    <div id="ui-layer">
+        <div id="score-board">SCORE: 0</div>
+    </div>
+    <div id="start-screen">
+        <h1>AR GESTURE SHOOTER</h1>
+        <div style="border: 1px solid #0ff; padding: 20px; text-align: left;">
+            <p>1. Make "Pistol" gesture (Index up, others curled).</p>
+            <p>2. Aim with Index Finger tip.</p>
+            <p>3. <b>Thumb Down</b> to Shoot.</p>
+        </div>
+        <h2 style="margin-top:30px; color:#0ff; animation: blink 1s infinite;">>> CLICK TO START <<</h2>
+    </div>
+</div>
+
+<script>
+    // --- 1. 配置与全局变量 ---
+    const MP_VERSION = '0.4.1646424915'; // 强制版本
+    const ENEMY_COUNT = 4;
+    const MAGNET_RADIUS = 0.15; // 屏幕占比 (0-1)
+    
+    let scene, camera, renderer;
+    let enemies = [];
+    let laserLine, reticle;
+    let score = 0;
+    
+    // 手势状态
+    let handPos = { x: 0.5, y: 0.5 }; // 归一化屏幕坐标 (0-1)
+    let isTracked = false;
+    let isTriggerPressed = false;
+    let lastTriggerTime = 0;
+    
+    // 音频上下文
+    let audioCtx;
+
+    // --- 2. 初始化 Three.js 环境 ---
+    function initThree() {
+        const canvas = document.getElementById('output-canvas');
+        
+        // 场景
+        scene = new THREE.Scene();
+        
+        // 透视相机：模拟人眼视角
+        camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.z = 5;
+
+        // 渲染器
+        renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+
+        // 灯光
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        dirLight.position.set(2, 5, 5);
+        scene.add(dirLight);
+
+        // 创建准心 (Reticle)
+        const reticleGeo = new THREE.RingGeometry(0.15, 0.18, 32);
+        const reticleMat = new THREE.MeshBasicMaterial({ color: 0x00ff00, side: THREE.DoubleSide, transparent: true, opacity: 0.8 });
+        reticle = new THREE.Mesh(reticleGeo, reticleMat);
+        scene.add(reticle);
+
+        // 创建激光指示线
+        const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,0)]);
+        const laserMat = new THREE.LineBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.6, linewidth: 2 });
+        laserLine = new THREE.Line(laserGeo, laserMat);
+        scene.add(laserLine);
+
+        // 初始化敌人
+        for(let i=0; i<ENEMY_COUNT; i++) {
+            spawnEnemy();
+        }
+
+        animate();
+    }
+
+    // --- 3. 游戏逻辑：敌人与射击 ---
+
+    function spawnEnemy() {
+        // 简单的飞盘几何体
+        const geometry = new THREE.CylinderGeometry(0.4, 0.4, 0.1, 16);
+        const material = new THREE.MeshPhongMaterial({ color: Math.random() * 0xffffff, shininess: 100 });
+        const disk = new THREE.Mesh(geometry, material);
+
+        // 旋转使圆面朝向屏幕
+        disk.rotation.x = Math.PI / 2;
+
+        // 随机出现在屏幕边缘外
+        const angle = Math.random() * Math.PI * 2;
+        const radius = 6 + Math.random() * 2; // 距离中心一定距离
+        disk.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, 0); // Z轴为0，在同一平面移动
+        
+        // 自定义属性
+        disk.userData = {
+            speed: 0.02 + Math.random() * 0.03,
+            rotSpeed: 0.1,
+            active: true
+        };
+
+        scene.add(disk);
+        enemies.push(disk);
+    }
+
+    function updateEnemies() {
+        const center = new THREE.Vector3(0, 0, 0);
+        
+        enemies.forEach((enemy, index) => {
+            if (!enemy.userData.active) return;
+
+            // 移动向中心
+            const dir = new THREE.Vector3().subVectors(center, enemy.position).normalize();
+            enemy.position.add(dir.multiplyScalar(enemy.userData.speed));
+            
+            // 自转
+            enemy.rotation.z += enemy.userData.rotSpeed;
+
+            // 如果太靠近中心（撞击玩家），重置
+            if (enemy.position.distanceTo(center) < 0.5) {
+                resetEnemy(enemy);
+                showFloatText("MISS", window.innerWidth/2, window.innerHeight/2, "#f00");
+                playSound('miss');
+            }
+        });
+    }
+
+    function resetEnemy(enemy) {
+        const angle = Math.random() * Math.PI * 2;
+        const radius = 6 + Math.random() * 3;
+        enemy.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, 0);
+        enemy.material.color.setHex(Math.random() * 0xffffff);
+    }
+
+    // --- 4. 核心：手势交互与 MediaPipe ---
+
+    function onResults(results) {
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            const landmarks = results.multiHandLandmarks[0];
+            isTracked = true;
+
+            // 1. 获取关键点
+            const indexTip = landmarks[8];  // 食指尖 (瞄准点)
+            const thumbTip = landmarks[4];  // 拇指尖
+            const indexMCP = landmarks[5];  // 食指根部 (用于检测拇指是否按下)
+
+            // 2. 映射坐标 (MediaPipe 0-1 => Three.js World Coordinates)
+            // 简单映射：假设 Z=0 平面覆盖屏幕
+            // X: 0(left) -> 1(right). Y: 0(top) -> 1(bottom)
+            // ThreeJS camera z=5, so visible width approx 10 units at z=0 (depending on aspect)
+            
+            // 转换为屏幕归一化坐标 (-1 to +1) 用于 Raycaster
+            const ndc = {
+                x: (1 - indexTip.x) * 2 - 1, // 镜像反转 X
+                y: -(indexTip.y * 2 - 1)
+            };
+
+            // 光滑移动 (Lerp)
+            handPos.x = handPos.x + (ndc.x - handPos.x) * 0.2;
+            handPos.y = handPos.y + (ndc.y - handPos.y) * 0.2;
+
+            // 3. 更新准心位置 (利用 Raycaster 找 z=0 平面上的点)
+            const vector = new THREE.Vector3(handPos.x, handPos.y, 0.5);
+            vector.unproject(camera);
+            const dir = vector.sub(camera.position).normalize();
+            const distance = -camera.position.z / dir.z;
+            const posOnPlane = camera.position.clone().add(dir.multiplyScalar(distance));
+
+            // --- 磁吸逻辑 ---
+            let targetPos = posOnPlane.clone();
+            let isLocked = false;
+            let targetEnemy = null;
+
+            let minDist = 999;
+            enemies.forEach(enemy => {
+                const dist = posOnPlane.distanceTo(enemy.position);
+                // 屏幕空间距离大概转换，这里简化为世界坐标距离判断
+                // 在 z=0 平面上，1 unit 约等于屏幕的 10-15%
+                if (dist < 1.5) { // 磁吸阈值
+                    if (dist < minDist) {
+                        minDist = dist;
+                        targetPos = enemy.position.clone(); // 吸附
+                        isLocked = true;
+                        targetEnemy = enemy;
+                    }
+                }
+            });
+
+            // 更新 UI 表现
+            reticle.position.copy(targetPos);
+            reticle.material.color.setHex(isLocked ? 0xff0000 : 0x00ff00);
+            reticle.rotation.z += 0.05; // 旋转动效
+
+            // 更新激光线 (从屏幕右下角发射到准心)
+            // 假设手在右下角位置 (World coords)
+            const handOrigin = new THREE.Vector3(3, -3, 2); 
+            laserLine.geometry.setFromPoints([handOrigin, targetPos]);
+
+
+            // 4. 触发检测 (拇指按下)
+            // 计算 Thumb Tip 到 Index MCP 的欧几里得距离
+            const triggerDist = Math.hypot(thumbTip.x - indexMCP.x, thumbTip.y - indexMCP.y);
+            // 经验值：张开时约 0.15+，闭合时约 < 0.05 (取决于手距离摄像头的远近，这里取相对值会更稳，但绝对值简单)
+            const TRIGGER_THRESHOLD = 0.06; 
+
+            const now = Date.now();
+            if (triggerDist < TRIGGER_THRESHOLD) {
+                if (!isTriggerPressed && (now - lastTriggerTime > 300)) {
+                    // 触发瞬间
+                    isTriggerPressed = true;
+                    lastTriggerTime = now;
+                    fireShot(targetEnemy, isLocked, results.image);
+                }
+            } else {
+                isTriggerPressed = false;
+            }
+
+        } else {
+            isTracked = false;
+            reticle.position.set(0,0,100); // Hide
+            laserLine.geometry.setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,0)]);
+        }
+    }
+
+    function fireShot(enemy, isLocked, imageInfo) {
+        // 视觉：准心缩放
+        reticle.scale.set(1.5, 1.5, 1.5);
+        setTimeout(() => reticle.scale.set(1, 1, 1), 100);
+
+        if (isLocked && enemy) {
+            // HIT
+            playSound('hit');
+            createExplosion(enemy.position);
+            resetEnemy(enemy); // 击碎补位
+            score += 100;
+            updateScore();
+            
+            // 屏幕坐标转换用于显示文字
+            const screenPos = toScreenPosition(enemy.position, camera);
+            showFloatText("HIT!", screenPos.x, screenPos.y, "#ff0");
+        } else {
+            // MISS
+            playSound('shoot');
+            // 获取当前准心屏幕位置
+            const vector = new THREE.Vector3(handPos.x, handPos.y, 0.5);
+            vector.unproject(camera);
+            const dir = vector.sub(camera.position).normalize();
+            const distance = -camera.position.z / dir.z;
+            const pos = camera.position.clone().add(dir.multiplyScalar(distance));
+            const screenPos = toScreenPosition(pos, camera);
+            
+            showFloatText("MISS", screenPos.x, screenPos.y, "#fff");
+        }
+    }
+
+    // --- 5. 辅助功能：音效、特效、工具 ---
+
+    function showFloatText(text, x, y, color) {
+        const div = document.createElement('div');
+        div.className = 'float-text';
+        div.innerText = text;
+        div.style.left = x + 'px';
+        div.style.top = y + 'px';
+        div.style.color = color;
+        div.style.textShadow = `0 0 10px ${color}`;
+        document.getElementById('ui-layer').appendChild(div);
+        setTimeout(() => div.remove(), 1000);
+    }
+
+    function createExplosion(pos) {
+        // 简单的粒子爆炸 (使用 ThreeJS Points)
+        // 为了保持单文件简洁，这里只做简单的几何体闪烁或不用复杂粒子系统
+        // 我们可以创建一个瞬间扩大的球体模拟爆炸
+        const geo = new THREE.SphereGeometry(0.5, 8, 8);
+        const mat = new THREE.MeshBasicMaterial({ color: 0xffaa00, wireframe: true });
+        const boom = new THREE.Mesh(geo, mat);
+        boom.position.copy(pos);
+        scene.add(boom);
+
+        let scale = 1;
+        const expand = () => {
+            scale += 0.2;
+            boom.scale.set(scale, scale, scale);
+            boom.material.opacity -= 0.1;
+            if (scale < 3) requestAnimationFrame(expand);
+            else scene.remove(boom);
+        };
+        expand();
+    }
+
+    function playSound(type) {
+        if (!audioCtx) return;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        if (type === 'hit') {
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(400, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 0.1);
+            gain.gain.setValueAtTime(0.5, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.1);
+        } else if (type === 'shoot') {
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(800, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(200, audioCtx.currentTime + 0.1);
+            gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.1);
+        } else if (type === 'miss') {
+             osc.type = 'sine';
+             osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+             gain.gain.setValueAtTime(0.5, audioCtx.currentTime);
+             gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.3);
+             osc.start();
+             osc.stop(audioCtx.currentTime + 0.3);
+        }
+    }
+
+    function toScreenPosition(objPos, camera) {
+        const vector = objPos.clone();
+        vector.project(camera);
+        const x = (vector.x * 0.5 + 0.5) * window.innerWidth;
+        const y = (-(vector.y * 0.5) + 0.5) * window.innerHeight;
+        return { x, y };
+    }
+
+    function updateScore() {
+        document.getElementById('score-board').innerText = "SCORE: " + score;
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        updateEnemies();
+        renderer.render(scene, camera);
+    }
+
+    // --- 6. 启动与 MediaPipe 加载 ---
+
+    document.getElementById('start-screen').addEventListener('click', async function() {
+        this.style.display = 'none';
+        
+        // Init Audio
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+        // Init ThreeJS
+        initThree();
+
+        // Init MediaPipe
+        const videoElement = document.getElementById('input-video');
+        const hands = new Hands({locateFile: (file) => {
+            // 关键：强制锁定 WASM 版本路径
+            return `https://unpkg.com/@mediapipe/hands@${MP_VERSION}/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+        
+        cameraUtils.start();
+    });
+
+    // Handle Resize
+    window.addEventListener('resize', () => {
+        if(camera && renderer) {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    });
+
+</script>
+</body>
+</html>
